@@ -1,0 +1,203 @@
+---
+name: Mirror upstream AutoJs6 release
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-upstream-autojs6-release
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'maryjeck/AutoJs6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Copy and verify the official APKs on GitHub
+        shell: bash
+        # yamllint disable rule:line-length
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          SOURCE = "SuperMonster003/AutoJs6"
+          DESTINATION = "maryjeck/AutoJs6"
+
+          def api(path, method="GET", data=None, missing_ok=False):
+              request = urllib.request.Request(
+                  "https://api.github.com/repos/" + path,
+                  data=json.dumps(data).encode() if data is not None else None,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                  method=method,
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if missing_ok and error.code == 404:
+                      return None
+                  raise
+
+          def find_release(tag):
+              page = 1
+              while True:
+                  releases = api(DESTINATION + "/releases?per_page=100&page=" + str(page))
+                  matches = [release for release in releases if release["tag_name"] == tag]
+                  if len(matches) > 1:
+                      raise RuntimeError("Multiple destination releases use the same tag")
+                  if matches:
+                      return matches[0]
+                  if len(releases) < 100:
+                      return None
+                  page += 1
+
+          def upload_asset(release_id, path):
+              request = urllib.request.Request(
+                  "https://uploads.github.com/repos/" + DESTINATION + "/releases/"
+                  + str(release_id) + "/assets?name=" + path.name,
+                  data=path.read_bytes(),
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Content-Type": "application/vnd.android.package-archive",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(request, timeout=300) as response:
+                  return json.load(response)
+
+          def manifest(release):
+              assets = {}
+              for asset in release["assets"]:
+                  name = asset["name"]
+                  if (not re.fullmatch(r"autojs6-[A-Za-z0-9._-]+\.apk", name)
+                          or not re.fullmatch(r"sha256:[0-9a-f]{64}", asset.get("digest") or "")
+                          or asset["size"] <= 0 or asset["state"] != "uploaded"
+                          or name in assets):
+                      raise RuntimeError("Invalid or duplicate APK metadata: " + name)
+                  assets[name] = asset
+              if not assets:
+                  raise RuntimeError("No APK assets found; nothing will be published")
+              return assets
+
+          def verify_assets(release, expected):
+              actual = manifest(release)
+              if set(actual) != set(expected):
+                  raise RuntimeError("Release attachment names do not match upstream")
+              for name, asset in expected.items():
+                  if any(actual[name][field] != asset[field] for field in ("size", "digest")):
+                      raise RuntimeError("Release attachment differs from upstream: " + name)
+
+          def verify_file(path, asset):
+              with path.open("rb") as file:
+                  digest = "sha256:" + hashlib.file_digest(file, "sha256").hexdigest()
+              if path.stat().st_size != asset["size"] or digest != asset["digest"]:
+                  raise RuntimeError("Downloaded APK failed integrity verification: " + path.name)
+
+          def main():
+              if os.environ["GITHUB_REPOSITORY"] != DESTINATION:
+                  raise RuntimeError("This workflow may only write to " + DESTINATION)
+              source = api(SOURCE + "/releases/latest")
+              tag = source["tag_name"]
+              if source["draft"] or source["prerelease"] or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+                  raise RuntimeError("Expected a published stable AutoJs6 version")
+              expected = manifest(source)
+              ref_path = "/git/ref/tags/" + tag
+              source_ref = api(SOURCE + ref_path)["object"]
+              # shortcut: AutoJs6 currently uses lightweight tags; stop if upstream changes to annotated tags.
+              if source_ref["type"] != "commit":
+                  raise RuntimeError("Annotated tag requires review; refusing to replace its history")
+              target = source_ref["sha"]
+              destination_ref = api(DESTINATION + ref_path, missing_ok=True)
+              if destination_ref and (destination_ref["object"]["sha"] != target
+                                      or destination_ref["object"]["type"] != "commit"):
+                  raise RuntimeError("Existing destination tag differs; refusing to overwrite it")
+              body = (
+                  "> Mirror of the official [AutoJs6 " + tag + "](" + source["html_url"] + "). "
+                  "APKs are copied unchanged from upstream and verified by SHA-256.\n\n---\n\n"
+                  + (source["body"] or "")
+              )
+              destination = find_release(tag)
+              if destination:
+                  if (destination["name"] != source["name"] or destination["body"] != body
+                          or destination["prerelease"] != source["prerelease"]):
+                      raise RuntimeError("Existing release metadata differs; refusing to overwrite it")
+                  if not destination["draft"]:
+                      if destination_ref is None:
+                          raise RuntimeError("Published destination release has no matching tag")
+                      verify_assets(destination, expected)
+                      print("Already mirrored and verified: " + destination["html_url"])
+                      return
+              with tempfile.TemporaryDirectory(prefix="autojs6-release-") as directory:
+                  for name, asset in expected.items():
+                      url = asset["browser_download_url"]
+                      prefix = "https://github.com/" + SOURCE + "/releases/download/" + tag + "/"
+                      if url != prefix + name:
+                          raise RuntimeError("Unexpected upstream download URL")
+                      path = Path(directory) / name
+                      subprocess.run([
+                          "curl", "--fail", "--location", "--silent", "--show-error",
+                          "--proto", "=https", "--proto-redir", "=https", "--retry", "3",
+                          "--connect-timeout", "30", "--max-time", "300",
+                          "--output", str(path), url,
+                      ], check=True)
+                      verify_file(path, asset)
+                      print("Verified upstream APK: " + name, flush=True)
+                  if destination_ref is None:
+                      api(DESTINATION + "/git/refs", "POST", {"ref": "refs/tags/" + tag, "sha": target})
+                  if destination is None:
+                      destination = api(DESTINATION + "/releases", "POST", {
+                          "tag_name": tag, "target_commitish": target, "name": source["name"],
+                          "body": body, "draft": True, "prerelease": source["prerelease"],
+                      })
+                  existing = {asset["name"]: asset for asset in destination["assets"]}
+                  if set(existing) - set(expected) or len(existing) != len(destination["assets"]):
+                      raise RuntimeError("Draft contains unexpected or duplicate attachments")
+                  for name, asset in expected.items():
+                      if name in existing:
+                          if any(existing[name].get(field) != asset[field] for field in ("size", "digest", "state")):
+                              raise RuntimeError("Existing attachment differs; no clobber: " + name)
+                          continue
+                      upload_asset(destination["id"], Path(directory) / name)
+                      print("Uploaded verified APK: " + name, flush=True)
+                  current_source = api(SOURCE + "/releases/latest")
+                  if (any(current_source[field] != source[field] for field in ("id", "tag_name", "name", "body", "prerelease"))
+                          or api(SOURCE + ref_path)["object"]["sha"] != target):
+                      raise RuntimeError("Upstream release changed during copy; leaving draft unpublished")
+                  verify_assets(current_source, expected)
+                  release_path = DESTINATION + "/releases/" + str(destination["id"])
+                  draft = api(release_path)
+                  verify_assets(draft, expected)
+                  if (not draft["draft"] or draft["name"] != source["name"] or draft["body"] != body
+                          or draft["tag_name"] != tag
+                          or api(DESTINATION + ref_path)["object"]["sha"] != target):
+                      raise RuntimeError("Draft or tag changed unexpectedly; refusing to publish")
+                  api(release_path, "PATCH", {"draft": False, "make_latest": "true"})
+                  published = api(DESTINATION + "/releases/latest")
+                  verify_assets(published, expected)
+                  if published["id"] != destination["id"] or published["draft"]:
+                      raise RuntimeError("Published release verification failed")
+                  print("Published and verified: " + published["html_url"])
+
+          if __name__ == "__main__":
+              main()
+          PY
